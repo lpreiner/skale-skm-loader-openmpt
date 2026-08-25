@@ -1,0 +1,10 @@
+diff --git a/soundlib/SampleFormatVorbis.cpp b/soundlib/SampleFormatVorbis.cpp
+--- a/soundlib/SampleFormatVorbis.cpp
++++ b/soundlib/SampleFormatVorbis.cpp
+@@
+ 		consumed = stb_vorbis_decode_frame_pushdata(vorb, mpt::byte_cast<const unsigned char*>(data), mpt::saturate_cast<int>(dataLeft), &frame_channels, &output, &decodedSamples);
++		if(consumed == 0 && decodedSamples == 0)
++		{
++			break;
++		}
+ 		file.Skip(consumed);
