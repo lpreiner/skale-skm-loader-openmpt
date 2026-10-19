@@ -33,7 +33,8 @@ This experimental loader covers:
 - order lists and channel-major pattern decoding
 - notes, instruments, plain volume, and the verified XM-compatible effect range
 - PCM8, PCM16, and embedded Ogg Vorbis samples
-- sample loops, keymaps, primary envelopes, panning, and gain state
+- sample loops, keymaps, primary envelopes, fadeout, panning, and gain state,
+  with each instrument's layout selected by its record version (chunk ID 3–6)
 - Skale 0.70, 0.71, 0.75, and the 0.76 format family (versions up to 0.81)
 
 A note on versions: the header stamps a *format* version, not an application
@@ -53,9 +54,8 @@ Not covered:
   have no direct equivalent in soundlib's module graph).
 - Section 6 (VSTi state and Skale-owned synth routing).
 - Skale-native effects `0x10..0x13`.
-- Three 0.76-family instrument records in the corpus whose 716/784-byte prefixes
-  use a keymap encoding that has not been established; they fall back to their
-  first playable sample.
+- Instrument records with an unknown record version (chunk ID other than 3-6;
+  none in the corpus); they fall back to their first playable sample.
 
 ## Trying it locally
 
@@ -82,7 +82,9 @@ No `Snd_defs.h` change and no new module type are required.
 
 Built and render-tested against OpenMPT `master` at r25644 (libopenmpt
 0.9.0-pre.13), as a C++23 translation unit with the project's standard warning
-set: no errors, no warnings.
+set: no errors, no warnings. The record-version revision was rebuilt and
+re-rendered against `master` at `dc49d56` on 2026-10-19 (see `VALIDATION.md`
+section 6).
 
 No `.skm` files are distributed here. For something to load, clone the research
 repository and use its fixture corpus — every file in it is CC0 or otherwise
@@ -160,13 +162,13 @@ bytes that are not a valid Ogg page are enough to trigger it, and it happens
 fix: stop when a decode call consumes no bytes and produces no samples. It is
 not SKM-specific — any malformed or padded Vorbis stream can reach this.
 
-**This loader does not depend on that patch.** Skale pads every embedded stream
-with a fixed four bytes, `01 00 FF FF`, counted inside the stored inner length
-(1032/1032 corpus samples). The loader validates and excludes all four, so it
-never hands the decoder the bytes that trigger the condition. An earlier
-revision excluded only the trailing `FF FF` and did hang; the padding had been
-recorded as two bytes rather than four. Excluding all four is lossless —
-decoded sample counts are identical either way.
+**This loader does not depend on that patch.** The stored inner length of an
+embedded stream is self-inclusive (4 + stream length, 1032/1032 corpus
+samples), so the stream ends exactly at the audio chunk's end and the sample's
+EOF chunk header, `01 00 FF FF`, follows it. The loader checks that header and
+hands the decoder only the stream, so it never sees the bytes that trigger the
+condition. An earlier revision misread those bytes as padding inside the
+length and excluded only `FF FF`, and it did hang.
 
 Both fixes were confirmed to resolve the hang independently.
 

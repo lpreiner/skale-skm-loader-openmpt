@@ -198,12 +198,51 @@ recurrence unchanged. The residual reflects engine drift between the original
 checkout and r25644. (At the tool's 10 ms default the same render reads 0.87512;
 window size accounts for most of the apparent gap.)
 
-## 6. Known gaps in the evidence
+## 6. Record-version instrument layouts and chunk-list patterns (2026-10-19)
+
+The loader now selects each instrument's layout from its chunk ID (3–6): a
+direct or framed 128-entry keymap, then a 401/284/284/288-byte settings block.
+Section 2 is read as pattern chunks with a `u16` row count and half-width track
+chunks. The structural search over candidate prefix lengths remains only for
+unknown IDs.
+
+Revalidation:
+
+- **Build.** Fresh shallow OpenMPT clone (`dc49d56`) with the README's
+  integration steps and the stb_vorbis guard, `STATIC_LIB=1`, external codec
+  libraries disabled. It builds with no errors or warnings.
+- **Reference decoder.** The standalone C++ decoder, migrated the same way,
+  matches the Python verifier's totals on the 171-file private corpus:
+  2,574 patterns, 37,172/37,172 tracks, 1,793/1,793 located instrument
+  records, and 3,349 sample slots.
+- **Corpus renders.** The previous and migrated loaders rendered all 171
+  corpus files. 137 are bit-identical. All 34 that differ were attributed to
+  intended changes with a temporary state dump:
+  - all 34: fadeout is now read for every record version, where it
+    previously kept OpenMPT's default of 256;
+  - one file: ID-5 mixer strips, which were previously read 4 bytes off;
+  - two files: an ID-3 fader;
+  - four files: partially mapped framed keymaps.
+- **Paired XM exports.** Fadeout at keymap end + 0 matches Skale's own XM
+  exports for 16/16 instruments with 928-byte prefixes and 11/11 with
+  1056-byte prefixes.
+- **Skale references.** Against Skale's exports, `the dream engine.skm` moves
+  slightly closer (waveform correlation 0.8186 → 0.8218, level −1.64 →
+  −1.58 dB). `surprise attack 2.skm` also improves slightly, and the
+  `aws_chords`/`skalable chords` renders are unchanged within 0.0005.
+- **Robustness.** 600 mutated or truncated inputs produced no crashes
+  (release build, no sanitizers).
+
+## 7. Known gaps in the evidence
 
 - Section 4 (VST/FX), section 5's buses and sends, section 6 (VSTi/routing), and
   native effects `0x10..0x13` are unimplemented and therefore untested.
-- Three 0.76-family instrument records with 716/784-byte prefixes fall back to
-  their first playable sample; their keymap encoding is unestablished.
+- Instrument layouts are selected by record version (chunk ID 3-6). The
+  partially mapped framed keymaps (716/784-byte prefixes) are now decoded;
+  that unmapped notes are silent in Skale is assumed, not tested, although no
+  corpus pattern plays one. Fadeout, Note Death, and mixer volume/BAL are read
+  for every record version; only the 928- and 1056-byte prefixes have
+  paired-XM fadeout evidence.
 - The volume column's non-plain families are undecoded; only the verified plain
   `0..128` family and the `xx 80` absent-volume sentinel are imported.
 - Note value `0x80` is provisionally mapped to Note Cut on 315 corpus

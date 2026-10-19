@@ -11,8 +11,9 @@
  *          binary was disassembled, decompiled, or debugged.
  *
  *          VST/VSTi state and Skale's SUB/FX routing graph are not mapped.
- *          Some 0.76 instruments with 716/784-byte prefixes use an unknown
- *          keymap encoding and fall back to their first playable sample.
+ *          Instrument record layouts are selected by the instrument chunk ID;
+ *          records with an unknown ID fall back to a bounded structural search
+ *          and their first playable sample.
  *
  *          NOT AN OPENMPT CONTRIBUTION AS IT STANDS. This file was developed
  *          with AI assistance, which OpenMPT's contribution policy does not
@@ -274,11 +275,93 @@ void ApplySKMEnvelope(const SKMEnvelopeInfo &src, InstrumentEnvelope &dst)
 	dst.nLoopEnd = src.loopEnd;
 }
 
-// Locate the nested sample list by validating its framing and sample sizes.
-// The prefix is fixed before 0.76 but has several 0.76 layouts. A missing
-// list is valid for sample-less instrument or text records.
+// Instrument chunk IDs 3..6 are record versions. Each record is
+// `u8 index, name, keymap[128], settings[], nested sample list`:
+// IDs 3/4 store one local sample-slot byte per note, IDs 5/6 store framed
+// entries `u8 flag, u8 layer_count, layer[layer_count]` with 4-byte layers
+// `slot, 00, 7F, 00` (unmapped = `00 00`). Only counts 0 and 1 are observed;
+// reading the second byte as a count is a conjecture, so the first layer's
+// slot is used and further layers are skipped.
+constexpr uint16 SKMFirstRecordVersion = 3;
+constexpr uint16 SKMLastRecordVersion = 6;
+constexpr std::size_t SKMKeymapEntries = 128;
+
+std::size_t SKMSettingsLength(uint16 recordVersion)
+{
+	switch(recordVersion)
+	{
+	case 3: return 401;
+	case 4: return 284;
+	case 5: return 284;
+	default: return 288;  // 6: the 284-byte block plus BGR color and a pad byte
+	}
+}
+
+struct SKMInstrumentPrefix
+{
+	std::array<uint8, SKMKeymapEntries> slots{};
+	std::array<bool, SKMKeymapEntries> mapped{};
+	std::size_t keymapEnd = 0;  // record-relative; settings start here
+	std::size_t listStart = 0;  // record-relative nested sample list
+};
+
+// Returns false for a malformed known record version. An unknown version
+// leaves `prefix` empty so the caller can use the structural fallback.
+bool ReadSKMInstrumentPrefix(mpt::span<const std::byte> buf, std::size_t recBase, std::size_t recLen,
+	std::size_t start, uint16 recordVersion, std::optional<SKMInstrumentPrefix> &prefix)
+{
+	prefix.reset();
+	if(recordVersion < SKMFirstRecordVersion || recordVersion > SKMLastRecordVersion)
+		return true;
+	if(recBase > buf.size() || recLen > buf.size() - recBase || start > recLen)
+		return false;
+	SKMInstrumentPrefix p;
+	std::size_t pos = start;
+	if(recordVersion <= 4)
+	{
+		if(recLen - pos < SKMKeymapEntries)
+			return false;
+		for(std::size_t note = 0; note < SKMKeymapEntries; note++)
+		{
+			p.slots[note] = std::to_integer<uint8>(buf[recBase + pos + note]);
+			p.mapped[note] = true;
+		}
+		pos += SKMKeymapEntries;
+	} else
+	{
+		for(std::size_t note = 0; note < SKMKeymapEntries; note++)
+		{
+			if(recLen - pos < 2)
+				return false;
+			const uint8 flag = std::to_integer<uint8>(buf[recBase + pos]);
+			const uint8 layers = std::to_integer<uint8>(buf[recBase + pos + 1]);
+			if(flag > 1 || (flag == 1) != (layers > 0))
+				return false;
+			pos += 2;
+			if((recLen - pos) / 4u < layers)
+				return false;
+			if(layers > 0)
+			{
+				p.slots[note] = std::to_integer<uint8>(buf[recBase + pos]);
+				p.mapped[note] = true;
+			}
+			pos += 4u * layers;
+		}
+	}
+	p.keymapEnd = pos;
+	const std::size_t settingsLength = SKMSettingsLength(recordVersion);
+	if(recLen - pos < settingsLength || recLen - pos - settingsLength < 8)
+		return false;
+	p.listStart = pos + settingsLength;
+	prefix = p;
+	return true;
+}
+
+// Fallback for unknown record versions only: locate the nested sample list by
+// validating its framing and sample sizes at each known prefix length. A
+// missing list is valid for sample-less instrument or text records.
 std::optional<std::size_t> LocateSKMSampleList(mpt::span<const std::byte> buf, std::size_t recBase, std::size_t recLen,
-	std::size_t start, uint32 versionRaw)
+	std::size_t start)
 {
 	if(recBase > buf.size() || recLen > buf.size() - recBase || recLen < 8 || start > recLen)
 		return std::nullopt;
@@ -289,9 +372,7 @@ std::optional<std::size_t> LocateSKMSampleList(mpt::span<const std::byte> buf, s
 			return false;
 		uint16 id = PeekU16(buf, recBase + off);
 		uint16 tag = PeekU16(buf, recBase + off + 2);
-		if(!(id == 1 || id == 3))
-			return false;
-		if(!(tag == 1 || tag == 2 || tag == SKMTagEOF))
+		if(!((id == 1 && (tag == 1 || tag == SKMTagEOF)) || ((id == 2 || id == 3) && tag == 2)))
 			return false;
 		uint32 length = PeekU32(buf, recBase + off + 4);
 		if(length > recLen - off - 8)
@@ -314,29 +395,7 @@ std::optional<std::size_t> LocateSKMSampleList(mpt::span<const std::byte> buf, s
 		return true;
 	};
 
-	// Known layouts use a small finite set of prefix sizes.
-	if(versionRaw == 7000 || versionRaw == 7100 || versionRaw == 7500)
-	{
-		if(529 > recLen - start)
-			return std::nullopt;
-		const std::size_t candidate = start + 529;
-		return validateCandidate(candidate) ? std::optional<std::size_t>{candidate} : std::nullopt;
-	}
-	if(versionRaw == 7600)
-	{
-		static constexpr std::size_t gaps[] = {928, 1056, 1052, 1048, 784, 716, 544, 412};
-		for(const auto gap : gaps)
-		{
-			if(gap > recLen - start)
-				continue;
-			const std::size_t candidate = start + gap;
-			if(validateCandidate(candidate))
-				return candidate;
-		}
-		return std::nullopt;
-	}
-
-	// Unknown versions: try every prefix size the known layouts use instead of
+	// Try every prefix size the known record versions produce instead of
 	// scanning. An open-ended scan would validate a fresh chunk list at every
 	// offset, making a single crafted instrument record quadratic to parse.
 	static constexpr std::size_t knownGaps[] = {1056, 1052, 1048, 928, 784, 716, 544, 529, 412};
@@ -352,9 +411,13 @@ std::optional<std::size_t> LocateSKMSampleList(mpt::span<const std::byte> buf, s
 }
 
 // Section 2: order list + channel-major pattern/track/row grammar.
+// After the order list, section 2 is an ordinary chunk list of patterns
+// (id=1, tag=1) closed by EOF. Each pattern payload is `u8 index, u16 rows`
+// followed by half-width track chunks `u8 id=1, u8 tag, u16 length`, where
+// tag 1 is a track (`u8 channel, events[]`) and tag 0xFF ends the list.
 
-constexpr uint32 SKMPatternSig = 0x00010001;  // bytes 01 00 01 00, read as LE u32
-constexpr uint16 SKMTrackSepMarker = 0x0101;  // bytes 01 01
+constexpr uint8 SKMTrackTag = 0x01;
+constexpr uint8 SKMTrackTagEnd = 0xFF;
 
 // 0x81 is Note Off. 0x80 is provisionally mapped to Note Cut.
 constexpr uint8 SKMNoteOff = 0x81;
@@ -625,7 +688,7 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 	m_playBehaviour.reset(kFT2FinetunePrecision);
 
 	// Section 1: title, message, initial tempo.
-	if(songTextChunk.IsValid() && songTextChunk.GetLength() >= 18)
+	if(songTextChunk.IsValid() && songTextChunk.GetLength() >= 9)
 	{
 		// Title C string, optional NUL separator, message, a 10-byte zero footer,
 		// then the fixed 8-byte trailer. The footer is fixed-width in files Skale
@@ -674,55 +737,54 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 	// Validate framing even without allocation; record IDs sanitize the order list.
 	std::array<bool, 256> patternIDs{};
 	{
-		std::size_t off = 0x103;
+		std::vector<SKMChunk> patternChunks;
+		std::size_t consumed = 0;
+		const std::size_t listLength = patSpan.size() - 0x103;
+		if(!ReadSKMChunkList(patSpan, 0x103, listLength, patternChunks, consumed)
+			|| consumed != listLength || patternChunks.empty()
+			|| patternChunks.back().id != 1 || patternChunks.back().tag != SKMTagEOF || patternChunks.back().length != 0)
+			return false;
 		// Reused across every track; tracks are decoded one at a time.
 		std::vector<std::optional<SKMCell>> rows;
-		for(;;)
+		for(const auto &pc : patternChunks)
 		{
-			if(off > patSpan.size())
-				return false;
-			const std::size_t bytesLeft = patSpan.size() - off;
-			if(bytesLeft == 8)
-			{
-				if(PeekU16(patSpan, off) != 1 || PeekU16(patSpan, off + 2) != SKMTagEOF || PeekU32(patSpan, off + 4) != 0)
-					return false;
+			if(pc.tag == SKMTagEOF)
 				break;
-			}
-			if(bytesLeft < 17)
+			if(pc.id != 1 || pc.tag != 1 || pc.length < 3)
 				return false;
-			if(PeekU32(patSpan, off) != SKMPatternSig)
-				return false;
-			const uint16 packedSize = PeekU16(patSpan, off + 4);
-			if(packedSize < 9)
-				return false;
-			if(off > patSpan.size() - 4 || packedSize > patSpan.size() - off - 4)
-				return false;
-			const std::size_t dataEnd = off + 4 + packedSize;
-			if(patSpan.size() - dataEnd < 4)
-				return false;
-			if(patSpan[dataEnd] != std::byte{0x01} || patSpan[dataEnd + 1] != std::byte{0xFF}
-				|| patSpan[dataEnd + 2] != std::byte{0x00} || patSpan[dataEnd + 3] != std::byte{0x00})
-				return false;
-			const PATTERNINDEX patIndex = std::to_integer<uint8>(patSpan[off + 8]);
+			const std::size_t body = pc.dataOffset;
+			const std::size_t tend = body + pc.length;
+			const PATTERNINDEX patIndex = std::to_integer<uint8>(patSpan[body]);
 			if(patternIDs[patIndex])
 				return false;
 			patternIDs[patIndex] = true;
-			const uint8 rowsRaw = std::to_integer<uint8>(patSpan[off + 9]);
-			const ROWINDEX numRows = rowsRaw ? rowsRaw : 256;  // zero encodes the 256-row limit
+			// Skale writes 1..256 rows; 256 is stored as 00 01.
+			const ROWINDEX numRows = PeekU16(patSpan, body + 1);
+			if(numRows == 0)
+				return false;
 
 			const bool storePattern = (loadFlags & loadPatternData)
 				&& patIndex < MAX_PATTERNS && Patterns.Insert(patIndex, numRows);
-			// Tracks are channel-major and separated by 01 01.
-			std::size_t toff = off + 13;
-			const std::size_t tend = dataEnd;
+			// Tracks are channel-major, one per channel, in channel order.
+			std::size_t toff = body + 3;
 			CHANNELINDEX expectedChannel = 0;
-			while(toff < tend)
+			bool sawEnd = false;
+			while(tend - toff >= 4)
 			{
-				if(tend - toff < 2)
+				const uint8 trackID = std::to_integer<uint8>(patSpan[toff]);
+				const uint8 trackTag = std::to_integer<uint8>(patSpan[toff + 1]);
+				const uint16 ln = PeekU16(patSpan, toff + 2);
+				toff += 4;
+				if(trackID != 1)
 					return false;
-				const uint16 ln = PeekU16(patSpan, toff);
-				toff += 2;
-				if(ln < 3 || ln > tend - toff)
+				if(trackTag == SKMTrackTagEnd)
+				{
+					if(ln != 0)
+						return false;
+					sawEnd = true;
+					break;
+				}
+				if(trackTag != SKMTrackTag || ln < 3 || ln > tend - toff)
 					return false;
 				const CHANNELINDEX channel = std::to_integer<uint8>(patSpan[toff]);
 				if(channel != expectedChannel || channel >= numChannels)
@@ -744,16 +806,9 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 
 				toff += ln;
 				expectedChannel++;
-				if(toff == tend)
-					break;
-				if(tend - toff < 2 || PeekU16(patSpan, toff) != SKMTrackSepMarker)
-					return false;
-				toff += 2;
 			}
-			if(toff != tend || expectedChannel != numChannels)
+			if(!sawEnd || toff != tend || expectedChannel != numChannels)
 				return false;
-
-			off = dataEnd + 4;  // include the 01 ff 00 00 trailer
 		}
 	}
 
@@ -773,8 +828,8 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 	if(repeatPattern < Order().size())
 		Order().SetRestartPos(repeatPattern);
 
-	// Section 3: instruments and samples. Some 0.76 instruments with
-	// 716/784-byte prefixes use an unknown keymap and fall back to sample 1.
+	// Section 3: instruments and samples. The instrument chunk ID selects the
+	// keymap and settings-block layout; unknown IDs fall back to sample 1.
 	// Instrument, envelope, keymap, and sample metadata are always parsed:
 	// libopenmpt scans modules for names and counts with sample loading off.
 	// Only the audio payload itself is gated.
@@ -797,7 +852,7 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 		{
 			if(rec.tag == SKMTagEOF || rec.length == 0)
 				continue;
-			// Record IDs vary by layout; tag 1 identifies instruments.
+			// Record IDs are layout versions; tag 1 identifies instruments.
 			if(rec.tag != 1 || rec.length < 2)
 				return false;
 			const uint8 recordIndex = std::to_integer<uint8>(insSpan[rec.dataOffset]);
@@ -818,37 +873,58 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 			SAMPLEINDEX sampleIdx = 0;
 			std::array<SAMPLEINDEX, 256> localSamples{};
 			std::array<bool, 256> localSlotsSeen{};
-			std::optional<std::array<uint8, 96>> keymap;
+			bool hasKeymap = false;
+			std::array<uint8, 96> keymapSlots{};  // local sample slot per playable note
+			std::array<bool, 96> keymapMapped{};
 			std::optional<uint16> instrumentFadeOut;
+			std::optional<uint8> noteDeath;
 			std::optional<float> mixerVolume, mixerBalance;
 			std::optional<SKMEnvelopeInfo> volumeEnvelope, panningEnvelope;
 			if(nameEndRel < rec.length)
 			{
-				auto listStart = LocateSKMSampleList(insSpan, rec.dataOffset, rec.length, nameEndRel, versionRaw);
+				std::optional<SKMInstrumentPrefix> prefix;
+				if(!ReadSKMInstrumentPrefix(insSpan, rec.dataOffset, rec.length, nameEndRel, rec.id, prefix))
+					return false;
+				std::optional<std::size_t> listStart;
+				if(prefix)
+					listStart = prefix->listStart;
+				else
+					listStart = LocateSKMSampleList(insSpan, rec.dataOffset, rec.length, nameEndRel);
 				if(listStart)
 				{
-					// Fadeout is known only for the canonical 928-byte prefix.
-					if(versionRaw == 7600 && *listStart - nameEndRel == 928)
+					if(prefix)
 					{
-						instrumentFadeOut = PeekU16(insSpan, rec.dataOffset + nameEndRel + 640);
-					}
-					// The mixer strip is anchored before the sample list. Boolean
-					// fields reject incompatible older two-band-EQ layouts.
-					if(versionRaw == 7600 && *listStart >= 281)
-					{
-						const std::size_t mixer = rec.dataOffset + *listStart;
-						const std::array<std::size_t, 9> flags = {
-							281, 136, 35, 34, 33, 32, 31, 22, 13,
-						};
-						const bool saneMixer = std::all_of(flags.begin(), flags.end(), [&](std::size_t back) {
-							return insSpan[mixer - back] == std::byte{0} || insSpan[mixer - back] == std::byte{1};
-						});
-						const float volume = PeekFloat32LE(insSpan, mixer - 279);
-						const float balance = PeekFloat32LE(insSpan, mixer - 275);
-						if(saneMixer && std::isfinite(volume) && volume >= 0.0f)
+						// Settings fields shared by every known record version, relative to
+						// the end of the 128 keymap entries: u16 fadeout at +0, mute +6,
+						// toggle01 +7, Note Death +8, f32 volume fader +9, f32 BAL +13.
+						// IDs 4-6 continue with SUB1-4 assign at +253..+256 and three
+						// 9-byte EQ bands at +257/+266/+275, each led by an enable flag.
+						const std::size_t settings = rec.dataOffset + prefix->keymapEnd;
+						instrumentFadeOut = PeekU16(insSpan, settings);
+						noteDeath = std::to_integer<uint8>(insSpan[settings + 8]);
+						bool saneMixer = insSpan[settings + 7] == std::byte{0} || insSpan[settings + 7] == std::byte{1};
+						if(rec.id >= 4)
+						{
+							static constexpr std::size_t flags[] = {253, 254, 255, 256, 257, 266, 275};
+							saneMixer = saneMixer && std::all_of(std::begin(flags), std::end(flags), [&](std::size_t off) {
+								return insSpan[settings + off] == std::byte{0} || insSpan[settings + off] == std::byte{1};
+							});
+						}
+						const float volume = PeekFloat32LE(insSpan, settings + 9);
+						const float balance = PeekFloat32LE(insSpan, settings + 13);
+						if(saneMixer && std::isfinite(volume) && volume >= 0.0f
+							&& std::isfinite(balance) && balance >= -0.5f && balance <= 0.5f)
+						{
 							mixerVolume = volume;
-						if(saneMixer && std::isfinite(balance) && balance >= -0.5f && balance <= 0.5f)
 							mixerBalance = balance;
+						}
+						// Notes 0..95 are playable; entries 96..127 are not reachable.
+						hasKeymap = true;
+						for(std::size_t note = 0; note < keymapSlots.size(); note++)
+						{
+							keymapSlots[note] = prefix->slots[note];
+							keymapMapped[note] = prefix->mapped[note];
+						}
 					}
 					std::vector<SKMChunk> sub;
 					std::size_t subConsumed = 0;
@@ -858,35 +934,6 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 						|| sub.back().id != 1 || sub.back().tag != SKMTagEOF || sub.back().length != 0)
 						return false;
 
-					// Later 0.76-family keymaps use 96 framed six-byte entries.
-					if(versionRaw == 7600 && *listStart >= nameEndRel && *listStart - nameEndRel >= 96u * 6u)
-					{
-						std::array<uint8, 96> candidate{};
-						bool validKeymap = true;
-						for(std::size_t note = 0; note < candidate.size(); note++)
-						{
-							const std::size_t entry = rec.dataOffset + nameEndRel + note * 6u;
-							if(insSpan[entry] != std::byte{1} || insSpan[entry + 1] != std::byte{1}
-								|| insSpan[entry + 3] != std::byte{0} || insSpan[entry + 4] != std::byte{0x7F}
-								|| insSpan[entry + 5] != std::byte{0})
-							{
-								validKeymap = false;
-								break;
-							}
-							candidate[note] = std::to_integer<uint8>(insSpan[entry + 2]);
-						}
-						if(validKeymap)
-							keymap = candidate;
-					} else if((versionRaw < 7600 && *listStart - nameEndRel == 529)
-						|| (versionRaw == 7600 && *listStart - nameEndRel == 412))
-					{
-						// Older formats and the compact 412-byte 0.76 layout store one
-						// local sample-slot byte per note.
-						std::array<uint8, 96> candidate{};
-						for(std::size_t note = 0; note < candidate.size(); note++)
-							candidate[note] = std::to_integer<uint8>(insSpan[rec.dataOffset + nameEndRel + note]);
-						keymap = candidate;
-					}
 					for(const auto &sc : sub)
 					{
 						if((sc.id != 2 && sc.id != 3) || sc.tag != 2)
@@ -935,26 +982,27 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 								decoded = true;
 							} else if(si.audioDataLength >= 10)
 							{
-								const uint32 streamLength = PeekU32(insSpan, si.audioDataOffset);
+								// The inner u32 length is self-inclusive: it counts its own four
+								// bytes plus the Ogg stream, which ends exactly at the end of the
+								// audio chunk. The sample's EOF chunk header (01 00 FF FF ...)
+								// follows directly and is checked as a framing guard. Passing
+								// those bytes to stb_vorbis would make it consume nothing while
+								// reporting need-more-data, spinning a length-driven read loop
+								// once the audio is already fully decoded.
+								const uint32 innerLength = PeekU32(insSpan, si.audioDataOffset);
 								const std::size_t streamOffset = si.audioDataOffset + 4;
-								// Skale pads every stream with a fixed 01 00 FF FF after the
-								// real Ogg EOS, counted inside the inner length. All four bytes
-								// must be excluded, not just the trailing FF FF: leaving 01 00
-								// in place makes stb_vorbis consume nothing while reporting
-								// need-more-data, which spins a length-driven read loop forever
-								// once the audio is already fully decoded. The padding carries
-								// no audio, so dropping it is lossless.
-								if(streamLength <= si.audioDataLength - 4 && streamLength >= 8
+								const std::size_t eofOffset = si.audioDataOffset + innerLength;
+								if(innerLength <= si.audioDataLength - 4 && innerLength >= 8
 									&& insSpan[streamOffset] == std::byte{'O'} && insSpan[streamOffset + 1] == std::byte{'g'}
 									&& insSpan[streamOffset + 2] == std::byte{'g'} && insSpan[streamOffset + 3] == std::byte{'S'}
-									&& insSpan[streamOffset + streamLength - 4] == std::byte{0x01}
-									&& insSpan[streamOffset + streamLength - 3] == std::byte{0x00}
-									&& insSpan[streamOffset + streamLength - 2] == std::byte{0xFF}
-									&& insSpan[streamOffset + streamLength - 1] == std::byte{0xFF})
+									&& insSpan[eofOffset] == std::byte{0x01}
+									&& insSpan[eofOffset + 1] == std::byte{0x00}
+									&& insSpan[eofOffset + 2] == std::byte{0xFF}
+									&& insSpan[eofOffset + 3] == std::byte{0xFF})
 								{
 									FileReader oggChunk = instrumentsChunk;
 									oggChunk.Seek(streamOffset);
-									oggChunk = oggChunk.ReadChunk(streamLength - 4);
+									oggChunk = oggChunk.ReadChunk(innerLength - 4);
 									decoded = ReadVorbisSample(newSampleIdx, oggChunk);
 								}
 							}
@@ -1039,7 +1087,7 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 			}
 
 			// Preserve sparse zero-based record IDs as one-based instruments.
-			ModInstrument *instr = AllocateInstrument(instrIndex, keymap ? 0 : sampleIdx);
+			ModInstrument *instr = AllocateInstrument(instrIndex, hasKeymap ? 0 : sampleIdx);
 			if(instr != nullptr)
 			{
 				instr->name = instrName;
@@ -1051,10 +1099,16 @@ bool CSoundFile::ReadSKM(FileReader &file, ModLoadingFlags loadFlags)
 					ApplySKMEnvelope(*panningEnvelope, instr->PanEnv);
 				if(instrumentFadeOut)
 					instr->nFadeOut = std::min<uint16>(*instrumentFadeOut, 32767);
-				if(keymap)
+				// Note Death: 0 = Cut, 1 = Note Off. Reading it as Skale's NNA is a
+				// conjecture; MOD_TYPE_XM playback does not evaluate NNAs, so this
+				// only preserves the setting.
+				if(noteDeath == 1)
+					instr->nNNA = NewNoteAction::NoteOff;
+				if(hasKeymap)
 				{
-					for(std::size_t note = 0; note < keymap->size(); note++)
-						instr->Keyboard[note + 12] = localSamples[(*keymap)[note]];
+					// Unmapped framed entries play nothing.
+					for(std::size_t note = 0; note < keymapSlots.size(); note++)
+						instr->Keyboard[note + 12] = keymapMapped[note] ? localSamples[keymapSlots[note]] : 0;
 				}
 			}
 		}
