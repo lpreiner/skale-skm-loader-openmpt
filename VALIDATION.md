@@ -224,8 +224,8 @@ Revalidation:
   - two files: an ID-3 fader;
   - four files: partially mapped framed keymaps.
 - **Paired XM exports.** Fadeout at keymap end + 0 matches Skale's own XM
-  exports for 16/16 instruments with 928-byte prefixes and 11/11 with
-  1056-byte prefixes.
+  exports for 16/16 instruments with 928-byte prefixes, 11/11 with 1056-byte
+  prefixes, and 87/87 in a 0.75 song (record ID 3).
 - **Skale references.** Against Skale's exports, `the dream engine.skm` moves
   slightly closer (waveform correlation 0.8186 → 0.8218, level −1.64 →
   −1.58 dB). `surprise attack 2.skm` also improves slightly, and the
@@ -241,12 +241,13 @@ Revalidation:
   partially mapped framed keymaps (716/784-byte prefixes) are now decoded;
   that unmapped notes are silent in Skale is assumed, not tested, although no
   corpus pattern plays one. Fadeout, Note Death, and mixer volume/BAL are read
-  for every record version; only the 928- and 1056-byte prefixes have
-  paired-XM fadeout evidence.
+  for every record version; record IDs 4 and 5 have no paired-XM fadeout
+  evidence.
 - The volume column's non-plain families are undecoded; only the verified plain
   `0..128` family and the `xx 80` absent-volume sentinel are imported.
-- Note value `0x80` is provisionally mapped to Note Cut on 315 corpus
-  occurrences; `0x81` (Note Off) is verified.
+- Note value `0x80` is still mapped to Note Cut defensively, but it never
+  occurs under the two-mode row grammar (0 of 239,260 note events; the earlier
+  315 count came from a superseded decoder). `0x81` (Note Off) is verified.
 - The load-time command-8 panning conversion tracks the active instrument only
   within a pattern, so a pattern entered with a held instrument, or reused under
   two different instruments, is approximated. See the comment in the source.
